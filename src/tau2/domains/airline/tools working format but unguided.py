@@ -1,17 +1,18 @@
 """Toolkit for the airline reservation system.
 
-Small-model schema/workflow version.
+Schema-focused version for small local models.
 
-Design goals:
-- preserve original Tau2 airline tool names and behavior for scored actions;
-- remove union-heavy public argument schemas;
-- add one read-only batch inspection helper for existing-reservation workflows;
-- make overlapping tools less ambiguous, especially user lookup vs reservation lookup.
+Goals:
+- keep Tau2 public tool names and runtime behavior stable;
+- keep tool descriptions short and action-oriented;
+- avoid union-heavy public schemas such as List[FlightInfo | dict];
+- use simple list-of-object inputs for nested arguments while still coercing them
+  into the domain models inside each tool.
 """
 
 from copy import deepcopy
 from datetime import datetime, timedelta
-from typing import Any, List, Optional
+from typing import List, Optional
 
 from loguru import logger
 
@@ -90,19 +91,19 @@ class AirlineTools(ToolKitBase):
     def _get_datetime(self) -> str:
         return "2024-05-15T15:00:00"
 
-    def _coerce_flight_infos(self, flights: List[FlightInfo]) -> list[FlightInfo]:
+    def _coerce_flight_infos(self, flights: List[dict]) -> list[FlightInfo]:
         return [
             FlightInfo(**flight) if isinstance(flight, dict) else flight
             for flight in flights
         ]
 
-    def _coerce_passengers(self, passengers: List[Passenger]) -> list[Passenger]:
+    def _coerce_passengers(self, passengers: List[dict]) -> list[Passenger]:
         return [
             Passenger(**passenger) if isinstance(passenger, dict) else passenger
             for passenger in passengers
         ]
 
-    def _coerce_payments(self, payment_methods: List[Payment]) -> list[Payment]:
+    def _coerce_payments(self, payment_methods: List[dict]) -> list[Payment]:
         return [
             Payment(**payment) if isinstance(payment, dict) else payment
             for payment in payment_methods
@@ -115,54 +116,6 @@ class AirlineTools(ToolKitBase):
 
     def _clean_time(self, time_est: str) -> str:
         return time_est.replace("+1", "")
-
-    def _dump_model(self, value: Any) -> Any:
-        if hasattr(value, "model_dump"):
-            try:
-                return value.model_dump(mode="json")
-            except TypeError:
-                return value.model_dump()
-        if isinstance(value, list):
-            return [self._dump_model(item) for item in value]
-        if isinstance(value, tuple):
-            return [self._dump_model(item) for item in value]
-        if isinstance(value, dict):
-            return {str(key): self._dump_model(item) for key, item in value.items()}
-        return value
-
-    def _guided_result(
-        self,
-        tool_name: str,
-        data: Any,
-        guidance: str,
-        next_tools: Optional[List[str]] = None,
-        ask_user: Optional[List[str]] = None,
-    ) -> dict:
-        return {
-            "tool_name": tool_name,
-            "tool_complete": True,
-            "do_not_repeat_this_tool": True,
-            "data": self._dump_model(data),
-            "guidance": guidance,
-            "next_tools": next_tools or [],
-            "ask_user": ask_user or [],
-        }
-
-    def _available_seats_for_cabin(self, available_seats: dict, cabin: CabinClass) -> int:
-        cabin_value = getattr(cabin, "value", cabin)
-        for key in (cabin, cabin_value, str(cabin_value), str(cabin)):
-            if key in available_seats:
-                return available_seats[key]
-        return 0
-
-    def _unique_preserve_order(self, values: List[str]) -> list[str]:
-        seen = set()
-        result = []
-        for value in values:
-            if value not in seen:
-                seen.add(value)
-                result.append(value)
-        return result
 
     def _search_direct_flight(
         self,
@@ -198,32 +151,6 @@ class AirlineTools(ToolKitBase):
                 )
         return results
 
-
-    def _search_onestop_flight(
-        self, origin: str, destination: str, date: str
-    ) -> list[tuple[DirectFlight, DirectFlight]]:
-        results = []
-        for result1 in self._search_direct_flight(
-            date=date, origin=origin, destination=None
-        ):
-            result1.date = date
-            date2 = (
-                self._next_date(date)
-                if "+1" in result1.scheduled_arrival_time_est
-                else date
-            )
-            leave_after = self._clean_time(result1.scheduled_arrival_time_est)
-
-            for result2 in self._search_direct_flight(
-                date=date2,
-                origin=result1.destination,
-                destination=destination,
-                leave_after=leave_after,
-            ):
-                result2.date = date2
-                results.append([result1, result2])
-        return results
-
     def _payment_for_update(
         self, user: User, payment_id: str, total_price: int
     ) -> Optional[Payment]:
@@ -244,8 +171,7 @@ class AirlineTools(ToolKitBase):
         return Payment(payment_id=payment_id, amount=total_price)
 
     # ---------------------------------------------------------------------
-    # Public tools. Original tool names are kept stable for Tau2 scoring.
-    # One helper is added for small-model workflow reliability.
+    # Public tools. Names are kept stable for Tau2 action scoring.
     # ---------------------------------------------------------------------
 
     @is_tool(ToolType.READ)
@@ -288,200 +214,15 @@ class AirlineTools(ToolKitBase):
 
 
     @is_tool(ToolType.READ)
-    def inspect_user_reservations(
-        self, user_id: str, reservation_ids: List[str]
-    ) -> dict:
-        """Use once at the start of an existing-reservation request when user_id and reservation IDs are known. Fetches user profile plus full reservation details."""
-        user = self._get_user(user_id)
-        requested_ids = self._unique_preserve_order(reservation_ids)
-        owned_ids = set(user.reservations)
-
-        reservations = {}
-        missing_reservation_ids = []
-        not_owned_reservation_ids = []
-
-        for reservation_id in requested_ids:
-            if reservation_id not in self.db.reservations:
-                missing_reservation_ids.append(reservation_id)
-                continue
-            if reservation_id not in owned_ids:
-                not_owned_reservation_ids.append(reservation_id)
-                continue
-            reservations[reservation_id] = self._get_reservation(reservation_id)
-
-        data = {
-            "user": user,
-            "requested_reservation_ids": requested_ids,
-            "owned_reservation_ids": list(user.reservations),
-            "reservations": reservations,
-            "missing_reservation_ids": missing_reservation_ids,
-            "not_owned_reservation_ids": not_owned_reservation_ids,
-        }
-
-        ask_user = []
-        if missing_reservation_ids or not_owned_reservation_ids:
-            ask_user.append("Ask for corrected reservation IDs.")
-        ask_user.append(
-            "If the user has not specified which reservation to cancel or change, ask them to map each action to a reservation ID."
-        )
-
-        return self._guided_result(
-            "inspect_user_reservations",
-            data,
-            (
-                "User and requested reservations have been inspected. Do not inspect the same user/reservation set again. "
-                "Next apply policy, ask for any missing action details, or call the relevant search/write tool."
-            ),
-            next_tools=[
-                "cancel_reservation",
-                "inspect_flight_change_options",
-                "update_reservation_baggages",
-                "update_reservation_passengers",
-                "send_certificate",
-                "transfer_to_human_agents",
-            ],
-            ask_user=ask_user,
-        )
+    def get_user_details(self, user_id: str) -> User:
+        """Get user profile: reservation IDs, saved passengers, membership, and payment methods."""
+        return self._get_user(user_id)
 
     @is_tool(ToolType.READ)
-    def inspect_flight_change_options(
-        self,
-        reservation_id: str,
-        date: Optional[str] = None,
-        origin: Optional[str] = None,
-        destination: Optional[str] = None,
-        cabin: Optional[CabinClass] = None,
-        include_onestop: bool = False,
-    ) -> dict:
-        """Inspect one reservation and search replacement flights. Use after the reservation is known and the user gives a desired date, route, or cabin change. Read-only."""
-        reservation = self._get_reservation(reservation_id)
+    def get_reservation_details(self, reservation_id: str) -> Reservation:
+        """Get one reservation: itinerary, passengers, bags, payment history, cabin, insurance, and status."""
+        return self._get_reservation(reservation_id)
 
-        search_origin = origin or reservation.origin
-        search_destination = destination or reservation.destination
-        search_cabin = cabin or reservation.cabin
-        passenger_count = len(reservation.passengers)
-
-        missing_info = []
-        if not search_origin:
-            missing_info.append("origin")
-        if not search_destination:
-            missing_info.append("destination")
-        if not date:
-            missing_info.append("date")
-        if not search_cabin:
-            missing_info.append("cabin")
-
-        direct_options = []
-        onestop_options = []
-
-        if not missing_info:
-            direct_candidates = self._search_direct_flight(
-                date=date,
-                origin=search_origin,
-                destination=search_destination,
-            )
-            for option in direct_candidates:
-                option.date = date
-                if (
-                    self._available_seats_for_cabin(
-                        option.available_seats, search_cabin
-                    )
-                    >= passenger_count
-                ):
-                    direct_options.append(option)
-
-            if include_onestop:
-                for first, second in self._search_onestop_flight(
-                    origin=search_origin,
-                    destination=search_destination,
-                    date=date,
-                ):
-                    first_ok = (
-                        self._available_seats_for_cabin(
-                            first.available_seats, search_cabin
-                        )
-                        >= passenger_count
-                    )
-                    second_ok = (
-                        self._available_seats_for_cabin(
-                            second.available_seats, search_cabin
-                        )
-                        >= passenger_count
-                    )
-                    if first_ok and second_ok:
-                        onestop_options.append([first, second])
-
-        data = {
-            "reservation": reservation,
-            "search": {
-                "origin": search_origin,
-                "destination": search_destination,
-                "date": date,
-                "cabin": getattr(search_cabin, "value", search_cabin),
-                "passenger_count": passenger_count,
-                "include_onestop": include_onestop,
-            },
-            "missing_info": missing_info,
-            "direct_options": direct_options,
-            "onestop_options": onestop_options,
-        }
-
-        ask_user = []
-        next_tools = []
-        if missing_info:
-            ask_user.append(f"Ask the user for missing flight-change details: {', '.join(missing_info)}.")
-        elif direct_options or onestop_options:
-            ask_user.append("Ask the user which replacement option they want, unless they already clearly chose one.")
-            next_tools.append("update_reservation_flights")
-        else:
-            ask_user.append("Tell the user no suitable options were found and ask for a different date/route, or search one-stop if allowed.")
-            next_tools.extend(["inspect_flight_change_options", "search_onestop_flight"])
-
-        return self._guided_result(
-            "inspect_flight_change_options",
-            data,
-            (
-                "Replacement options have been inspected. Do not repeat this call with the same arguments. "
-                "After the user chooses an option, call update_reservation_flights with the complete new itinerary, including unchanged segments."
-            ),
-            next_tools=next_tools,
-            ask_user=ask_user,
-        )
-
-    @is_tool(ToolType.READ)
-    def get_reservation_details(self, reservation_id: str) -> dict:
-        """Get full details for one reservation. Use for a single reservation when batch inspection is not needed."""
-        reservation = self._get_reservation(reservation_id)
-        return self._guided_result(
-            "get_reservation_details",
-            reservation,
-            (
-                "Reservation inspection is complete. Do not call get_reservation_details again for this same reservation_id. "
-                "Next apply policy, ask for missing user choices, or call the relevant write/search tool."
-            ),
-            next_tools=[
-                "cancel_reservation",
-                "inspect_flight_change_options",
-                "update_reservation_baggages",
-                "update_reservation_passengers",
-                "send_certificate",
-            ],
-            ask_user=["If the requested action or desired change is unclear, ask the user before writing."],
-        )
-    @is_tool(ToolType.READ)
-    def get_user_details(self, user_id: str) -> dict:
-        """Validate a user_id once. Returns reservation IDs, saved passengers, membership, and payment methods. Does not return reservation contents."""
-        user = self._get_user(user_id)
-        return self._guided_result(
-            "get_user_details",
-            user,
-            (
-                "User lookup is complete. Do not call get_user_details again for this same user_id. "
-                "If reservation IDs are known, inspect reservations next."
-            ),
-            next_tools=["inspect_user_reservations", "get_reservation_details"],
-            ask_user=["If no reservation IDs are known, ask the user for the reservation ID(s)."],
-        )
     @is_tool(ToolType.READ)
     def list_all_airports(self) -> AirportInfo:
         """List supported airport codes and city names."""
@@ -508,67 +249,53 @@ class AirlineTools(ToolKitBase):
             AirportCode(iata="LGA", city="LaGuardia"),
         ]
 
-
     @is_tool(ToolType.READ)
     def search_direct_flight(
         self, origin: str, destination: str, date: str
-    ) -> dict:
-        """Search nonstop available flights after origin, destination, and date are known."""
-        options = self._search_direct_flight(
+    ) -> list[DirectFlight]:
+        """Search nonstop available flights for origin, destination, and date."""
+        return self._search_direct_flight(
             date=date, origin=origin, destination=destination
-        )
-        return self._guided_result(
-            "search_direct_flight",
-            options,
-            (
-                "Direct-flight search is complete. Do not repeat with the same route/date. "
-                "If suitable options exist, ask the user to choose one or update the reservation if the user already chose."
-            ),
-            next_tools=["update_reservation_flights", "search_onestop_flight"],
-            ask_user=["If multiple suitable options exist, ask which flight the user wants."],
         )
 
     @is_tool(ToolType.READ)
     def search_onestop_flight(
         self, origin: str, destination: str, date: str
-    ) -> dict:
-        """Search one-stop options after origin, destination, and date are known."""
-        options = self._search_onestop_flight(
-            origin=origin, destination=destination, date=date
-        )
-        return self._guided_result(
-            "search_onestop_flight",
-            options,
-            (
-                "One-stop search is complete. Do not repeat with the same route/date. "
-                "If suitable options exist, ask the user to choose one or update the reservation if the user already chose."
-            ),
-            next_tools=["update_reservation_flights"],
-            ask_user=["If multiple suitable options exist, ask which itinerary the user wants."],
-        )
+    ) -> list[tuple[DirectFlight, DirectFlight]]:
+        """Search available one-stop itineraries for origin, destination, and date."""
+        results = []
+        for result1 in self._search_direct_flight(
+            date=date, origin=origin, destination=None
+        ):
+            result1.date = date
+            date2 = (
+                self._next_date(date)
+                if "+1" in result1.scheduled_arrival_time_est
+                else date
+            )
+            leave_after = self._clean_time(result1.scheduled_arrival_time_est)
+
+            for result2 in self._search_direct_flight(
+                date=date2,
+                origin=result1.destination,
+                destination=destination,
+                leave_after=leave_after,
+            ):
+                result2.date = date2
+                results.append([result1, result2])
+        return results
 
     @is_tool(ToolType.READ)
-    def get_flight_status(self, flight_number: str, date: str) -> dict:
+    def get_flight_status(self, flight_number: str, date: str) -> str:
         """Get status for one flight on one date."""
-        status = self._get_flight_instance(flight_number, date).status
-        return self._guided_result(
-            "get_flight_status",
-            status,
-            "Flight status lookup is complete. Use the status to apply policy; do not repeat the same lookup.",
-            next_tools=["get_reservation_details", "cancel_reservation", "send_certificate"],
-        )
+        return self._get_flight_instance(flight_number, date).status
 
     @is_tool(ToolType.GENERIC)
-    def calculate(self, expression: str) -> dict:
-        """Calculate arithmetic after required numbers are known."""
+    def calculate(self, expression: str) -> str:
+        """Calculate arithmetic for prices, fees, refunds, totals, and differences."""
         if not all(char in "0123456789+-*/(). " for char in expression):
             raise ValueError("Invalid characters in expression")
-        result = str(round(float(eval(expression, {"__builtins__": None}, {})), 2))
-        return self._guided_result(
-            "calculate",
-            result,
-            "Calculation is complete. Use this result in the next policy decision, user message, or write tool; do not repeat the same calculation.",
-        )
+        return str(round(float(eval(expression, {"__builtins__": None}, {})), 2))
 
     @is_tool(ToolType.WRITE)
     def book_reservation(
@@ -578,14 +305,14 @@ class AirlineTools(ToolKitBase):
         destination: str,
         flight_type: FlightType,
         cabin: CabinClass,
-        flights: List[FlightInfo],
-        passengers: List[Passenger],
-        payment_methods: List[Payment],
+        flights: List[dict],
+        passengers: List[dict],
+        payment_methods: List[dict],
         total_baggages: int,
         nonfree_baggages: int,
         insurance: Insurance,
-    ) -> dict:
-        """Book a new reservation after selected flights, passenger details, bags, insurance choice, payment amounts, and total price are known."""
+    ) -> Reservation:
+        """Book a reservation. flights use flight_number/date. passengers use profile fields. payment_methods use payment_id/amount."""
         flights = self._coerce_flight_infos(flights)
         passengers = self._coerce_passengers(passengers)
         payment_methods = self._coerce_payments(payment_methods)
@@ -678,16 +405,11 @@ class AirlineTools(ToolKitBase):
 
         self.db.reservations[reservation_id] = reservation
         self.db.users[user_id].reservations.append(reservation_id)
-
-        return self._guided_result(
-            "book_reservation",
-            reservation,
-            "Booking is complete. Do not repeat this booking call. Next summarize the new reservation to the user.",
-        )
+        return reservation
 
     @is_tool(ToolType.WRITE)
-    def cancel_reservation(self, reservation_id: str) -> dict:
-        """Cancel one reservation after reservation details, policy eligibility, and required confirmation are known."""
+    def cancel_reservation(self, reservation_id: str) -> Reservation:
+        """Cancel one reservation and add negative refund payments."""
         reservation = self._get_reservation(reservation_id)
         logger.debug(reservation.model_dump_json(indent=4))
 
@@ -700,20 +422,11 @@ class AirlineTools(ToolKitBase):
 
         logger.debug(self._get_reservation(reservation_id).model_dump_json(indent=4))
         logger.warning("Seats release not implemented for cancellation!!!")
-
-        return self._guided_result(
-            "cancel_reservation",
-            reservation,
-            (
-                "Cancellation is complete for this reservation. Do not cancel it again. "
-                "If more reservations must be cancelled, call cancel_reservation once for the next different reservation_id; otherwise summarize the result."
-            ),
-            next_tools=["cancel_reservation", "inspect_flight_change_options", "update_reservation_flights"],
-        )
+        return reservation
 
     @is_tool(ToolType.WRITE)
-    def send_certificate(self, user_id: str, amount: int) -> dict:
-        """Add a compensation certificate to a user's payment methods after policy determines compensation is owed."""
+    def send_certificate(self, user_id: str, amount: int) -> str:
+        """Add a compensation certificate to a user's payment methods."""
         user = self._get_user(user_id)
 
         for payment_id in [f"certificate_{id}" for id in self._get_new_payment_id()]:
@@ -724,14 +437,9 @@ class AirlineTools(ToolKitBase):
                     source="certificate",
                 )
                 user.payment_methods[payment_id] = new_payment
-                message = (
+                return (
                     f"Certificate {payment_id} added to user {user_id} "
                     f"with amount {amount}."
-                )
-                return self._guided_result(
-                    "send_certificate",
-                    message,
-                    "Certificate is complete. Do not send the same compensation again. Next summarize the compensation to the user.",
                 )
         raise ValueError("Too many certificates")
 
@@ -742,8 +450,8 @@ class AirlineTools(ToolKitBase):
         total_baggages: int,
         nonfree_baggages: int,
         payment_id: str,
-    ) -> dict:
-        """Update baggage counts after reservation details, desired bags, nonfree count, and payment_id are known."""
+    ) -> Reservation:
+        """Update baggage counts for one reservation and charge newly added nonfree bags."""
         reservation = self._get_reservation(reservation_id)
         user = self._get_user(reservation.user_id)
 
@@ -755,21 +463,17 @@ class AirlineTools(ToolKitBase):
 
         reservation.total_baggages = total_baggages
         reservation.nonfree_baggages = nonfree_baggages
-        return self._guided_result(
-            "update_reservation_baggages",
-            reservation,
-            "Baggage update is complete. Do not repeat this update. Next summarize the new baggage counts and charges.",
-        )
+        return reservation
 
     @is_tool(ToolType.WRITE)
     def update_reservation_flights(
         self,
         reservation_id: str,
         cabin: CabinClass,
-        flights: List[FlightInfo],
+        flights: List[dict],
         payment_id: str,
-    ) -> dict:
-        """Update cabin or flights. Requires selected replacement flight(s), payment_id, and complete new itinerary."""
+    ) -> Reservation:
+        """Update cabin or flights. flights is the full new itinerary, each item with flight_number/date."""
         flights = self._coerce_flight_infos(flights)
         reservation = self._get_reservation(reservation_id)
         user = self._get_user(reservation.user_id)
@@ -831,17 +535,13 @@ class AirlineTools(ToolKitBase):
 
         reservation.flights = reservation_flights
         reservation.cabin = cabin
-        return self._guided_result(
-            "update_reservation_flights",
-            reservation,
-            "Flight/cabin update is complete. Do not repeat this update. Next summarize the updated itinerary and any charge/refund.",
-        )
+        return reservation
 
     @is_tool(ToolType.WRITE)
     def update_reservation_passengers(
-        self, reservation_id: str, passengers: List[Passenger]
-    ) -> dict:
-        """Update passenger details after reservation details and corrected passenger info are known."""
+        self, reservation_id: str, passengers: List[dict]
+    ) -> Reservation:
+        """Update passenger details. Passenger count must not change."""
         passengers = self._coerce_passengers(passengers)
         reservation = self._get_reservation(reservation_id)
 
@@ -852,20 +552,12 @@ class AirlineTools(ToolKitBase):
             raise ValueError("Number of passengers does not match")
 
         reservation.passengers = deepcopy(passengers)
-        return self._guided_result(
-            "update_reservation_passengers",
-            reservation,
-            "Passenger update is complete. Do not repeat this update. Next summarize the corrected passenger details.",
-        )
+        return reservation
 
     @is_tool(ToolType.GENERIC)
-    def transfer_to_human_agents(self, summary: str) -> dict:
-        """Transfer to a human agent only when the user asks for a human or policy/tools cannot solve the issue."""
-        return self._guided_result(
-            "transfer_to_human_agents",
-            "Transfer successful",
-            "Transfer is complete. Do not call more tools.",
-        )
+    def transfer_to_human_agents(self, summary: str) -> str:
+        """Transfer to a human agent when policy or tools cannot solve the issue."""
+        return "Transfer successful"
 
 
     @is_tool(ToolType.READ)
