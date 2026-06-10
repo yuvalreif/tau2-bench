@@ -135,10 +135,51 @@ def get_response_usage(response: ModelResponse) -> Optional[dict]:
     usage: Optional[Usage] = response.get("usage")
     if usage is None:
         return None
-    return {
+    usage_data = {
         "completion_tokens": usage.completion_tokens,
         "prompt_tokens": usage.prompt_tokens,
     }
+    for key in ("completion_tokens_details", "prompt_tokens_details"):
+        value = _get_optional_value(usage, key)
+        if value is not None:
+            usage_data[key] = _jsonable(value)
+    return usage_data
+
+
+def _jsonable(value: Any) -> Any:
+    if hasattr(value, "model_dump"):
+        return value.model_dump()
+    if hasattr(value, "to_dict"):
+        return value.to_dict()
+    if isinstance(value, dict):
+        return {k: _jsonable(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_jsonable(v) for v in value]
+    return value
+
+
+def _get_optional_value(obj: Any, key: str) -> Any:
+    if obj is None:
+        return None
+    if isinstance(obj, dict):
+        return obj.get(key)
+    if hasattr(obj, "get"):
+        try:
+            return obj.get(key)
+        except Exception:
+            pass
+    return getattr(obj, key, None)
+
+
+def _extract_reasoning_fields(message: Any) -> dict[str, Any]:
+    fields = {}
+    message_data = _jsonable(message)
+    if isinstance(message_data, dict):
+        for key in ("thinking", "reasoning_content", "reasoning"):
+            value = message_data.get(key)
+            if value not in (None, ""):
+                fields[key] = value
+    return fields
 
 
 def to_tau2_messages(
@@ -462,6 +503,7 @@ def generate(
         "usage": usage,
         "generation_time_seconds": generation_time_seconds,
     }
+    response_data.update(_extract_reasoning_fields(response_choice.message))
     # Add timestamp to request data
     request_data["timestamp"] = request_timestamp
     _write_llm_log(request_data, response_data, call_name=call_name)
